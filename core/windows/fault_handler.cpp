@@ -21,6 +21,16 @@
 #include "hw/mem/addrspace.h"
 #include "hw/mem/mem_watch.h"
 #include <windows.h>
+#if !defined(LIBRETRO) && !defined(TARGET_UWP) && !defined(USE_BREAKPAD)
+#include "dynlink.h"
+#include "stdclass.h"
+#include "version.h"
+#include "log/InMemoryListener.h"
+#include <dbghelp.h>
+#include <atomic>
+#include <ctime>
+#include <io.h>
+#endif
 
 static PVOID vectoredHandler;
 static LONG (WINAPI *prevExceptionHandler)(EXCEPTION_POINTERS *ep);
@@ -103,6 +113,50 @@ static void writeContext(EXCEPTION_POINTERS *ep, const host_context_t &context)
 #endif
 }
 
+#if !defined(LIBRETRO) && !defined(TARGET_UWP) && !defined(USE_BREAKPAD)
+// Without Breakpad, a crash leaves nothing behind, Windows Error Reporting being often disabled on cabinets.
+// So a minidump and the last log lines are written where flycast.log goes: in the write dir when set,
+// else in the current dir.
+static WinLibLoader dbghelpLib("dbghelp.dll");
+static decltype(&MiniDumpWriteDump) miniDumpWriteDump;
+
+static void writeCrashDump(EXCEPTION_POINTERS *ep)
+{
+	static std::atomic<bool> written;
+	if (miniDumpWriteDump == nullptr || written.exchange(true))
+		return;
+	char name[64];
+	const time_t now = time(nullptr);
+	strftime(name, sizeof(name), "flycast-crash-%Y%m%d-%H%M%S", localtime(&now));
+	const std::string path = get_write_dir() + name + "-" + std::to_string(GetCurrentProcessId());
+
+	FILE *f = nowide::fopen((path + ".dmp").c_str(), "wb");
+	if (f != nullptr)
+	{
+		MINIDUMP_EXCEPTION_INFORMATION info{ GetCurrentThreadId(), ep, FALSE };
+		const MINIDUMP_TYPE type = (MINIDUMP_TYPE)(MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo
+				| MiniDumpWithUnloadedModules);
+		if (miniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), (HANDLE)_get_osfhandle(_fileno(f)),
+				type, &info, nullptr, nullptr))
+			ERROR_LOG(COMMON, "Crash dump written to %s.dmp", path.c_str());
+		fclose(f);
+	}
+	f = nowide::fopen((path + ".log").c_str(), "wt");
+	if (f != nullptr)
+	{
+		InMemoryListener *listener = InMemoryListener::getInstance();
+		if (listener != nullptr)
+			for (const std::string& line : listener->getLog())
+				fputs(line.c_str(), f);
+		fprintf(f, "Version: %s\nGame: %s\n", GIT_VERSION, settings.content.gameId.c_str());
+		fclose(f);
+	}
+}
+#else
+static void writeCrashDump(EXCEPTION_POINTERS *ep) {
+}
+#endif
+
 static LONG WINAPI exceptionHandler(EXCEPTION_POINTERS *ep)
 {
 	u32 dwCode = ep->ExceptionRecord->ExceptionCode;
@@ -120,6 +174,7 @@ static LONG WINAPI exceptionHandler(EXCEPTION_POINTERS *ep)
 	    	if (action != EXCEPTION_EXECUTE_HANDLER)
 	    		return action;
 	    }
+		writeCrashDump(ep);
 		RaiseFailFastException(ep->ExceptionRecord, ep->ContextRecord, 0);
     	return EXCEPTION_CONTINUE_SEARCH;
 	}
@@ -156,15 +211,35 @@ static LONG WINAPI exceptionHandler(EXCEPTION_POINTERS *ep)
 	ERROR_LOG(COMMON, "[GPF] Thread:%s PC %p unhandled access to %p", getThreadName(), (void *)context.pc, address);
 	if (prevExceptionHandler != nullptr)
 		prevExceptionHandler(ep);
+	writeCrashDump(ep);
 
 	RaiseFailFastException(ep->ExceptionRecord, ep->ContextRecord, 0);
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
+#if defined(_WIN64) && !defined(LIBRETRO) && !defined(TARGET_UWP) && !defined(USE_BREAKPAD)
+// Last chance for the other exceptions, which the vectored handler leaves to the program's handlers
+static LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS *ep)
+{
+	ERROR_LOG(COMMON, "[EXCEPTION] Thread:%s PC %p code %08x", getThreadName(), ep->ExceptionRecord->ExceptionAddress,
+			(unsigned)ep->ExceptionRecord->ExceptionCode);
+	writeCrashDump(ep);
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 void os_InstallFaultHandler()
 {
+#if !defined(LIBRETRO) && !defined(TARGET_UWP) && !defined(USE_BREAKPAD)
+	// Loaded beforehand: loading a library while crashing could deadlock
+	if (miniDumpWriteDump == nullptr)
+		miniDumpWriteDump = dbghelpLib.getFunc("MiniDumpWriteDump", miniDumpWriteDump);
+#endif
 #if defined(_WIN64) && !defined(TARGET_UWP)
 	prevExceptionHandler = SetUnhandledExceptionFilter(nullptr);
+#if !defined(LIBRETRO) && !defined(USE_BREAKPAD)
+	SetUnhandledExceptionFilter(unhandledExceptionFilter);
+#endif
 	vectoredHandler = AddVectoredExceptionHandler(1, exceptionHandler);
 #else
 	prevExceptionHandler = SetUnhandledExceptionFilter(exceptionHandler);
