@@ -264,6 +264,7 @@ std::array<std::array<Option<int>, 2>, 4> NetworkExpansionDevices{{
 Option<bool> PerGameVmu("PerGameVmu", true, "config");
 #ifdef _WIN32
 Option<bool, false> UseRawInput("RawInput", false, "input");
+Option<bool, false> BackgroundKeyboard("BackgroundKeyboard", false, "input");
 #endif
 Option<bool> UsePhysicalVmuMemory("UsePhysicalVmuMemory", false);
 

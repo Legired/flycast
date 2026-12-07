@@ -1893,6 +1893,14 @@ msgstr "Utiliser Raw Input"
 msgid "Supports multiple pointing devices (mice, light guns) and keyboards"
 msgstr "Supporte plusieurs périphériques de pointage (souris, pistolets optiques) et claviers"
 
+#: core/ui/settings_controls.cpp
+msgid "Read the keyboard in the background"
+msgstr "Lire le clavier en arrière-plan"
+
+#: core/ui/settings_controls.cpp
+msgid "Keys are read even when another application is in the foreground"
+msgstr "Les touches sont lues même quand une autre application est au premier plan"
+
 #: core/ui/settings_controls.cpp:1108
 msgid "Dreamcast Devices"
 msgstr "Périphériques Dreamcast"

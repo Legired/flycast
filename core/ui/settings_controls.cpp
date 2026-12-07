@@ -1156,6 +1156,8 @@ void gui_settings_controls(std::array<bool, 4>& mapleDevicesChanges, std::array<
 	OptionSlider(T("Mouse sensitivity"), config::MouseSensitivity, 1, 500);
 #if defined(_WIN32) && !defined(TARGET_UWP)
 	OptionCheckbox(T("Use Raw Input"), config::UseRawInput, T("Supports multiple pointing devices (mice, light guns) and keyboards"));
+	OptionCheckbox(T("Read the keyboard in the background"), config::BackgroundKeyboard,
+			T("Keys are read even when another application is in the foreground"));
 #endif
 
 	ImGui::Spacing();

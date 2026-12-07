@@ -227,6 +227,8 @@ static void checkRawInput()
 		return;
 	if (useRawInput)
 	{
+		// Both register the keyboard for raw input, which only one window can receive
+		rawinput::termBackgroundKeyboard(true);
 		GamepadDevice::Unregister(sdl_keyboard);
 		sdl_keyboard = nullptr;
 		for (auto& it : sdl_mice)
@@ -250,6 +252,28 @@ static void checkRawInput()
 #endif
 		GamepadDevice::Register(sdl_keyboard);
 	}
+#endif
+}
+
+#if defined(_WIN32) && !defined(TARGET_UWP)
+static void backgroundKeyEvent(u8 keycode, bool pressed)
+{
+	if (sdl_keyboard != nullptr)
+		sdl_keyboard->input((SDL_Scancode)keycode, pressed);
+}
+#endif
+
+// BackgroundKeyboard: keys are also read when another application is in the foreground,
+// for instance when a frontend launched the game and kept the focus.
+static void checkBackgroundKeyboard()
+{
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	// Raw input devices are read in the background anyway when the option is set.
+	// Multiboard slaves have no input: the master reads the keyboard.
+	if (config::BackgroundKeyboard && sdl_keyboard != nullptr && !settings.naomi.slave)
+		rawinput::initBackgroundKeyboard(backgroundKeyEvent);
+	else
+		rawinput::termBackgroundKeyboard(true);
 #endif
 }
 
@@ -345,6 +369,10 @@ void input_sdl_quit()
 	for (auto [id, mouse] : sdl_mice)
 		GamepadDevice::Unregister(mouse);
 	sdl_mice.clear();
+#if defined(_WIN32) && !defined(TARGET_UWP)
+	// The GUI is gone: no key release
+	rawinput::termBackgroundKeyboard(false);
+#endif
 	GamepadDevice::Unregister(sdl_keyboard);
 	sdl_keyboard.reset();
 	SDL_QuitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_HAPTIC);
@@ -403,6 +431,7 @@ static void handleSlaveKeyboardEvents();
 void input_sdl_handle()
 {
 	SDLGamepad::UpdateRumble();
+	checkBackgroundKeyboard();
 	handleSlaveKeyboardEvents();
 
 	SDL_Event event;
@@ -436,8 +465,9 @@ void input_sdl_handle()
 					// Route other keyboard events to master in multiboard mode
 					if (settings.naomi.slave) {
 #if defined(_WIN32) && !defined(TARGET_UWP)
-						// The master receives raw input directly even when in the background
-						if (!config::UseRawInput)
+						// The master receives raw input directly even when in the background,
+						// and reads the keyboard itself when BackgroundKeyboard is set
+						if (!config::UseRawInput && !config::BackgroundKeyboard)
 #endif
 							Multiboard::keyboardEvent(event.key.keysym.scancode, event.type == SDL_KEYDOWN);
 						break;

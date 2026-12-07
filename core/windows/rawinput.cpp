@@ -23,6 +23,7 @@
 #include <initguid.h>
 #include <devpkey.h>
 #include "hw/maple/maple_devs.h"
+#include "cfg/option.h"
 #include "nowide/stackstring.hpp"
 
 #include <algorithm>
@@ -251,6 +252,25 @@ void RawMouse::updateState(RAWMOUSE* state)
 		setWheel(-(short)state->usButtonData / WHEEL_DELTA);
 }
 
+// USB HID usage of a raw keyboard event, which is also the SDL scancode. 0xff if unknown.
+static u8 toUsbKeycode(const RAWKEYBOARD& keyboard)
+{
+	if ((keyboard.Flags & RI_KEY_E1) != 0)
+		return 0xff;
+	u16 scancode = keyboard.MakeCode;
+	if ((keyboard.Flags & RI_KEY_E0) != 0)
+	{
+		for (u32 i = 0; i < std::size(Ps2toUsbE0); i++)
+			if (Ps2toUsbE0[i][0] == scancode)
+				return Ps2toUsbE0[i][1];
+		return 0xff;
+	}
+	// The make code is 0xff on keyboard overrun
+	if (scancode >= std::size(Ps2toUsb))
+		return 0xff;
+	return Ps2toUsb[scancode];
+}
+
 static LRESULT CALLBACK rawWindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	if (msg != WM_INPUT)
@@ -260,9 +280,11 @@ static LRESULT CALLBACK rawWindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
 	UINT size = sizeof(ri);
 	if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1
 			// Ignore input received while the app isn't in the foreground, except keyboard input
-			// for a multiboard master since the game may be displayed by a slave window
+			// for a multiboard master since the game may be displayed by a slave window,
+			// or when the keyboard is read in the background
 			|| (GET_RAWINPUT_CODE_WPARAM(wParam) != RIM_INPUT
-				&& (ri.header.dwType != RIM_TYPEKEYBOARD || !settings.naomi.multiboard || settings.naomi.slave)))
+				&& (ri.header.dwType != RIM_TYPEKEYBOARD
+					|| (!config::BackgroundKeyboard && (!settings.naomi.multiboard || settings.naomi.slave)))))
 	{
 		DefWindowProcA(hWnd, msg, wParam, lParam);
 		return 0;
@@ -272,30 +294,14 @@ static LRESULT CALLBACK rawWindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM
 	{
 	case RIM_TYPEKEYBOARD:
 		{
-			if ((ri.data.keyboard.Flags & RI_KEY_E1) != 0)
-				break;
 			auto it = keyboards.find(ri.header.hDevice);
 			if (it == keyboards.end())
 				break;
 
-			u16 scancode = ri.data.keyboard.MakeCode;
 			bool pressed = (ri.data.keyboard.Flags & RI_KEY_BREAK) == 0;
-			u8 keycode = 0xff;
-			if ((ri.data.keyboard.Flags & RI_KEY_E0) != 0)
-			{
-				for (u32 i = 0; i < std::size(Ps2toUsbE0); i++)
-					if (Ps2toUsbE0[i][0] == scancode)
-					{
-						keycode = Ps2toUsbE0[i][1];
-						DEBUG_LOG(INPUT, "[%d] E0 key %x -> %x", it->second->maple_port(), scancode, keycode);
-						break;
-					}
-			}
-			else
-			{
-				keycode = Ps2toUsb[scancode];
-				DEBUG_LOG(INPUT, "[%d] key %x -> %x", it->second->maple_port(), scancode, keycode);
-			}
+			u8 keycode = toUsbKeycode(ri.data.keyboard);
+			DEBUG_LOG(INPUT, "[%d] key %x flags %x -> %x", it->second->maple_port(), ri.data.keyboard.MakeCode,
+					ri.data.keyboard.Flags, keycode);
 			if (keycode != 0xff)
 				it->second->input(keycode, pressed);
 		}
@@ -482,6 +488,101 @@ void term()
 	for (auto& keyboard : keyboards)
 		GamepadDevice::Unregister(keyboard.second);
 	keyboards.clear();
+}
+
+// Keyboard read in the background when raw input devices aren't used (BackgroundKeyboard option).
+// Keys typed while another application is in the foreground go to the callback. The others are
+// left to SDL, except the release of a key pressed in the background.
+static HWND bgHwnd;
+static void (*bgCallback)(u8 keycode, bool pressed);
+static bool bgPressed[256];
+
+static LRESULT CALLBACK bgKeyboardWindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	if (msg == WM_INPUT && bgCallback != nullptr)
+	{
+		RAWINPUT ri;
+		UINT size = sizeof(ri);
+		if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1
+				&& ri.header.dwType == RIM_TYPEKEYBOARD)
+		{
+			const u8 keycode = toUsbKeycode(ri.data.keyboard);
+			const bool pressed = (ri.data.keyboard.Flags & RI_KEY_BREAK) == 0;
+			const bool background = GET_RAWINPUT_CODE_WPARAM(wParam) == RIM_INPUTSINK;
+			// Key repeats are dropped
+			if (keycode != 0xff && pressed != bgPressed[keycode] && (background || !pressed))
+			{
+				DEBUG_LOG(INPUT, "Background key %x %s", keycode, pressed ? "down" : "up");
+				bgPressed[keycode] = pressed;
+				bgCallback(keycode, pressed);
+			}
+		}
+	}
+	return DefWindowProcA(hWnd, msg, wParam, lParam);
+}
+
+void initBackgroundKeyboard(void (*callback)(u8 keycode, bool pressed))
+{
+	if (bgHwnd != nullptr)
+		return;
+	WNDCLASSA wndClass {};
+	wndClass.hInstance = GetModuleHandleA(nullptr);
+	wndClass.lpfnWndProc = bgKeyboardWindowProc;
+	wndClass.lpszClassName = "flycastBackgroundKeyboard";
+	if (RegisterClassA(&wndClass) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+	{
+		WARN_LOG(INPUT, "Background keyboard: RegisterClass failed (%lu)", GetLastError());
+		return;
+	}
+	bgHwnd = CreateWindowExA(0, wndClass.lpszClassName, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+	if (bgHwnd == nullptr)
+	{
+		WARN_LOG(INPUT, "Background keyboard: CreateWindow failed (%lu)", GetLastError());
+		UnregisterClassA(wndClass.lpszClassName, wndClass.hInstance);
+		return;
+	}
+	RAWINPUTDEVICE rid {};
+	rid.usUsagePage = HID_USAGE_PAGE_GENERIC;
+	rid.usUsage = HID_USAGE_GENERIC_KEYBOARD;
+	rid.dwFlags = RIDEV_INPUTSINK;
+	rid.hwndTarget = bgHwnd;
+	if (!RegisterRawInputDevices(&rid, 1, sizeof(rid)))
+	{
+		WARN_LOG(INPUT, "Background keyboard: RegisterRawInputDevices failed (%lu)", GetLastError());
+		DestroyWindow(bgHwnd);
+		bgHwnd = nullptr;
+		UnregisterClassA(wndClass.lpszClassName, wndClass.hInstance);
+		return;
+	}
+	std::fill(std::begin(bgPressed), std::end(bgPressed), false);
+	bgCallback = callback;
+	NOTICE_LOG(INPUT, "Keyboard read in the background");
+}
+
+void termBackgroundKeyboard(bool releaseKeys)
+{
+	if (bgHwnd == nullptr)
+		return;
+	RAWINPUTDEVICE rid {};
+	rid.usUsagePage = HID_USAGE_PAGE_GENERIC;
+	rid.usUsage = HID_USAGE_GENERIC_KEYBOARD;
+	rid.dwFlags = RIDEV_REMOVE;
+	rid.hwndTarget = nullptr;
+	RegisterRawInputDevices(&rid, 1, sizeof(rid));
+	DestroyWindow(bgHwnd);
+	bgHwnd = nullptr;
+	UnregisterClassA("flycastBackgroundKeyboard", GetModuleHandleA(nullptr));
+
+	auto callback = bgCallback;
+	bgCallback = nullptr;
+	for (int keycode = 0; keycode < (int)std::size(bgPressed); keycode++)
+		if (bgPressed[keycode])
+		{
+			bgPressed[keycode] = false;
+			if (releaseKeys)
+				callback((u8)keycode, false);
+		}
+	NOTICE_LOG(INPUT, "Keyboard no longer read in the background");
 }
 
 }

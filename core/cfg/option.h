@@ -596,8 +596,11 @@ extern std::array<std::array<Option<int>, 2>, 4> NetworkExpansionDevices;
 extern Option<bool> PerGameVmu;
 #ifdef _WIN32
 extern Option<bool, false> UseRawInput;
+// Keyboard read even when another application is in the foreground
+extern Option<bool, false> BackgroundKeyboard;
 #else
 constexpr bool UseRawInput = false;
+constexpr bool BackgroundKeyboard = false;
 #endif
 extern Option<bool> UsePhysicalVmuMemory;
 

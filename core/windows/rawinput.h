@@ -80,5 +80,12 @@ private:
 void init();
 void term();
 
+// Keyboard read in the background when raw input devices aren't used.
+// The callback receives USB HID usages, which are also SDL scancodes.
+void initBackgroundKeyboard(void (*callback)(u8 keycode, bool pressed));
+// releaseKeys: the callback receives the release of the keys still pressed.
+// Not when quitting: the keyboard device and the GUI may be gone.
+void termBackgroundKeyboard(bool releaseKeys);
+
 }
 #endif
