@@ -137,7 +137,7 @@ bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
 			break;
 		case EMU_BTN_SAVESTATE_RAM:
 			if (pressed)
-				gui_saveState(true, true);
+				gui_saveState(false, true);
 			break;
 		case EMU_BTN_SCREENSHOT:
 			if (pressed)
