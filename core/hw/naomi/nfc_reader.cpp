@@ -1246,6 +1246,25 @@ static int segaMifareSector0(Port h, const NfcCard *c, int bana, unsigned char b
     return 1;
 }
 
+// The LEDs' colour (the Sega reader's LED board, address 8, command 81: red, green, blue; an AIC Pico shows it, and
+// stays red until told one): its answer not waited for (a real LED board gives none, an AIC Pico one, skipped by the
+// next request as another command's answer)
+static bool segaLed(Port h, unsigned rgb)
+{
+    unsigned char raw[8] = { 8, 0x08, ++segaSeq, 0x81, 3, (unsigned char)(rgb >> 16), (unsigned char)(rgb >> 8), (unsigned char)rgb };
+    unsigned char f[20];
+    int fn = 0;
+    unsigned char sum = 0;
+    f[fn++] = 0xE0;
+    for (int i = 0; i < 8; i++)
+    {
+        sum += raw[i];
+        segaPut(f, &fn, raw[i]);
+    }
+    segaPut(f, &fn, sum);
+    return serialWrite(h, f, fn) != 0;
+}
+
 static void segaLoop(Port h)
 {
     unsigned char a[64];
@@ -1259,9 +1278,20 @@ static void segaLoop(Port h)
     if (segaRequest(h, 0x32, NULL, 0, a, &an, 500) >= 0)
         NOTICE_LOG(NAOMI, "nfc: %s reader, hardware %.*s", mode == NFC_READER_PICO ? "AIC Pico (Sega protocol)" : "Sega", an,
                  (const char *)a);
+    // The LEDs: blue waiting, green while a card read is on the reader, red while one whose blocks could not be read is;
+    // sent when it changes
+    unsigned ledSent = 0xFFFFFFFF, cardColour = 0;
+    bool hadCard = false;
     for (;;)
     {
         static const unsigned char both = 0x03; // MIFARE and FeliCa
+        unsigned led = hadCard ? cardColour : 0x0000FF;
+        if (led != ledSent)
+        {
+            if (!segaLed(h, led))
+                return;
+            ledSent = led;
+        }
         an = sizeof(a);
         if (segaRequest(h, 0x40, &both, 1, a, &an, 300) == -2)
             return;
@@ -1307,10 +1337,16 @@ static void segaLoop(Port h)
                 if (!c.blocksRead)
                     memset(c.blocks, 0, sizeof(c.blocks));
             }
+            if (!hadCard) // a card just put on: green read, red not read
+                cardColour = c.type == NFC_CARD_FELICA || c.blocksRead ? 0x00FF00 : 0xFF0000;
+            hadCard = true;
             publish(&c);
         }
         else
+        {
+            hadCard = false;
             publish(NULL);
+        }
         an = sizeof(a);
         segaRequest(h, 0x41, NULL, 0, a, &an, 300);
         sleepMs(200);
