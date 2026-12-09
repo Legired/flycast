@@ -17,6 +17,8 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "card_reader.h"
+#include "nfc_reader.h"
+#include "cfg/option.h"
 #include "oslib/oslib.h"
 #include "oslib/directory.h"
 #include "hw/sh4/modules/modules.h"
@@ -31,6 +33,21 @@
 
 namespace card_reader {
 
+// A real card held to the PC's reader (nfc_reader.h): its access code, the owner of the card files from then on
+static std::string realCardOwner;
+
+// The card file: <game>.card, or <game>-<access code>.card for the real card's player
+static std::string ownerCardPath()
+{
+	if (realCardOwner.empty())
+		return hostfs::getArcadeFlashPath() + ".card";
+	return hostfs::getArcadeFlashPath() + "-" + realCardOwner + ".card";
+}
+
+const std::string& getRealCardOwner() {
+	return realCardOwner;
+}
+
 class CardReaderWriter
 {
 public:
@@ -38,6 +55,8 @@ public:
 
 	void insertCard()
 	{
+		// the card's file kept while it is in the reader: another real card held to the reader meanwhile changes nothing
+		cardFile = ownerCardPath();
 		cardInserted = loadCard();
 		if (cardInserted)
 			INFO_LOG(NAOMI, "Card inserted");
@@ -45,12 +64,20 @@ public:
 
 	virtual void ejectCard() {}
 
+	bool hasCard() const {
+		return cardInserted;
+	}
+
 protected:
 	virtual bool loadCard() = 0;
 
+	std::string cardPath() const {
+		return cardFile.empty() ? ownerCardPath() : cardFile;
+	}
+
 	bool loadCard(u8 *cardData, u32 len)
 	{
-		std::string path = get_save_read_path(hostfs::getArcadeFlashPath() + ".card");
+		std::string path = get_save_read_path(cardPath());
 		FILE *fp = nowide::fopen(path.c_str(), "rb");
 		if (fp == nullptr)
 			return false;
@@ -65,7 +92,7 @@ protected:
 
 	void saveCard(const u8 *cardData, u32 len)
 	{
-		std::string path = hostfs::getArcadeFlashPath() + ".card";
+		std::string path = cardPath();
 		INFO_LOG(NAOMI, "Saving card file to %s", path.c_str());
 		safeFullSave(path, cardData, len);
 	}
@@ -80,6 +107,7 @@ protected:
 	}
 
 	bool cardInserted = false;
+	std::string cardFile; // the card's file, chosen at its insertion
 	std::deque<u8> outBuffer;
 	std::vector<u8> inBuffer;
 
@@ -1108,6 +1136,49 @@ void ejectCard()
 {
 	if (cardReader != nullptr)
 		cardReader->ejectCard();
+}
+
+// A real NFC card held to the PC's reader (nfc_reader.h, the [naomi] option CardReader), each frame on the emulator's
+// thread: its access code picks the player's card file (<game>-<code>.card, made by the game the first time) and the
+// card is inserted, as the Insert Card button does. A card in the reader stays until the game ejects it; the real card
+// taken off the reader ejects the HW210's IC card (WCCF), which sits on its reader while the player plays.
+void realCardPoll()
+{
+	if (nfc::nfcReaderMode() == nfc::NFC_READER_EMULATED || config::GGPOEnable)
+		return;
+	if (cardReader == nullptr && getRfidCardData(0) == nullptr)
+		return; // no card reader the real card can stand for (a barcode reader reads printed cards)
+	static unsigned lastSerial;
+	static bool inserted;
+	static bool told;
+	nfc::NfcCard card;
+	bool onReader = nfc::nfcReaderCard(&card);
+	if (onReader && card.serial != lastSerial)
+	{
+		if (cardReader != nullptr && cardReader->hasCard())
+		{
+			// the last player's card still inside: this one waits for its eject
+			if (!told)
+				NOTICE_LOG(NAOMI, "nfc: a card is still in the reader: the real card is inserted once it is ejected");
+			told = true;
+			return;
+		}
+		told = false;
+		lastSerial = card.serial;
+		char digits[21];
+		nfc::nfcAccessDigits(&card, digits);
+		realCardOwner = digits;
+		NOTICE_LOG(NAOMI, "nfc: card %s held to the reader: its card file %s", digits, ownerCardPath().c_str());
+		os_notify(strprintf("Card ...%s", digits + 16).c_str(), 2000);
+		insertCard(0);
+		inserted = true;
+	}
+	else if (!onReader && inserted)
+	{
+		inserted = false;
+		NOTICE_LOG(NAOMI, "nfc: card %s taken off the reader", realCardOwner.c_str());
+		ejectCard();
+	}
 }
 
 bool readerAvailable()

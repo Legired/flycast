@@ -3490,6 +3490,9 @@ std::string RFIDReaderWriterImpl::getCardPath() const
 		playerNum = 1;
 	else
 		playerNum = player_num + 1;
+	// a real NFC card held to the PC's reader (card_reader.cpp): player 1's card of that access code
+	if (playerNum == 1 && !card_reader::getRealCardOwner().empty())
+		return hostfs::getArcadeFlashPath() + "-p1-" + card_reader::getRealCardOwner() + ".card";
 	return hostfs::getArcadeFlashPath() + "-p" + std::to_string(playerNum) + ".card";
 }
 
