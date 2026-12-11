@@ -1,10 +1,26 @@
 /*
-	Copyright 2026 njz3
+	Copyright 2026 Legired
 
 	This file is part of Flycast.
 
+    Flycast is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 2 of the License, or
+    (at your option) any later version.
+
+    Flycast is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
+
+	Ported by its author from windowsloader's nfcreader.cpp and linuxloader's nfcReader.c (the parts written by the
+	same author), released here under the license above, GPL version 2 or later.
+
 	A real NFC card reader of the PC, in place of the emulated card (the [naomi] options CardReader and
-	CardReaderDevice), ported from windowsloader's nfcreader.cpp:
+	CardReaderDevice):
 	  CardReader        EMULATED (the default): no real reader, the Insert Card button and the card files as before
 	                    PCSC: a PC/SC reader (ACS ACR122U, Sony RC-S300/RC-S380, any CCID one): winscard.dll on Windows,
 	                    libpcsclite.so.1 on Linux, both loaded only when chosen
@@ -51,11 +67,17 @@ struct NfcCard
 	unsigned serial;              // changes each time a card is put on the reader
 };
 
-// NFC_READER_EMULATED, or the real reader chosen (read once)
+// The reader the options CardReader and CardReaderDevice choose, on the emulator's thread: its thread started the first
+// time, started again when they change (the settings, another game's); a card already on it is seen a moment later
+NfcReaderMode nfcReaderUpdate();
+
+// The reader running: NFC_READER_EMULATED for none
 NfcReaderMode nfcReaderMode();
 
-// The card on the real reader now: true and *card, false for none (or the emulated card chosen). The first call
-// starts the reader's thread: a card already on it is seen a moment later
+// The reader's thread stopped (the game closed), on the emulator's thread; nfcReaderUpdate() starts it again
+void nfcReaderStop();
+
+// The card on the real reader now: true and *card, false for none (or no real reader running)
 bool nfcReaderCard(NfcCard *card);
 
 // The card's access code as its 20 digits

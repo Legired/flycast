@@ -1,10 +1,25 @@
 /*
-	Copyright 2026 njz3
+	Copyright 2026 Legired
 
 	This file is part of Flycast.
 
-	A real NFC card reader of the PC (nfc_reader.h), ported from windowsloader's nfcreader.cpp (njz3, GPL v3) and
-	linuxloader's nfcReader.c. Four kinds of reader, each read by a thread that keeps the card now on it:
+    Flycast is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 2 of the License, or
+    (at your option) any later version.
+
+    Flycast is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
+
+	Ported by its author from windowsloader's nfcreader.cpp and linuxloader's nfcReader.c (the parts written by the
+	same author), released here under the license above, GPL version 2 or later.
+
+	A real NFC card reader of the PC (nfc_reader.h). Four kinds of reader, each read by a thread that keeps the card now on it:
 	- PC/SC (winscard.dll on Windows, libpcsclite.so.1 on Linux, loaded only when chosen): the reader's state waited
 	  for (SCardGetStatusChange), the card's kind from its ATR (PC/SC part 3), its UID or IDm by FF CA 00 00 00; a MIFARE
 	  Classic's sector 0 opened by FF 82 / FF 86 and read by FF B0. An ACR122U is read through its PN532 (CCID escape),
@@ -27,6 +42,8 @@
 #define NFC_READER_SUPPORTED
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cstdint>
@@ -76,20 +93,27 @@ static int strcasecmpPortable(const char *a, const char *b)
 static const unsigned char aimeKey[6] = {0x57, 0x43, 0x43, 0x46, 0x76, 0x32};
 static const unsigned char banaKey[6] = {0x60, 0x90, 0xD0, 0x06, 0x32, 0xF5};
 
-static int mode = -1;
+// The reader running: its mode and device, set before its thread starts and unchanged while it runs (device: the Pico's
+// port found by the thread)
+static int mode = NFC_READER_EMULATED;
 static char device[128];
 
-static std::mutex lock;
+// Never destroyed: a thread still running when the process exits finds them as they were
+static std::mutex &lock = *new std::mutex;
 static NfcCard kept;
 static bool present = false;
 static unsigned serialCount = 0;
 
-NfcReaderMode nfcReaderMode()
+// The reader's thread, on the emulator's thread only: started and stopped by nfcReaderUpdate() and nfcReaderStop()
+static std::atomic<bool> stopping{false};
+static std::thread *worker = nullptr;
+static bool started = false;                   // nfcReaderUpdate() chose the reader
+static std::string startedMode, startedDevice; // the options it was chosen with
+
+// The mode an option's value names
+static int parseMode(const std::string& value)
 {
-    if (mode >= 0)
-        return (NfcReaderMode)mode;
     static const char *const names[] = {"EMULATED", "PCSC", "PN532", "SEGA", "PICO"};
-    const std::string value = config::CardReader;
     int m = NFC_READER_EMULATED;
     for (int i = 0; i < 5; i++)
         if (strcasecmpPortable(value.c_str(), names[i]) == 0)
@@ -101,11 +125,12 @@ NfcReaderMode nfcReaderMode()
         WARN_LOG(NAOMI, "nfc: CardReader = %s: real card readers are read on Windows and Linux only", value.c_str());
     m = NFC_READER_EMULATED;
 #endif
-    snprintf(device, sizeof(device), "%s", config::CardReaderDevice.get().c_str());
-    if (m != NFC_READER_EMULATED)
-        NOTICE_LOG(NAOMI, "nfc: real card reader, CardReader = %s, CardReaderDevice = \"%s\"", names[m], device);
-    mode = m;
-    return (NfcReaderMode)m;
+    return m;
+}
+
+NfcReaderMode nfcReaderMode()
+{
+    return (NfcReaderMode)mode;
 }
 
 static uint64_t now()
@@ -114,9 +139,11 @@ static uint64_t now()
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Cut short when the reader's thread is asked to stop
 static void sleepMs(int ms)
 {
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    for (; ms > 0 && !stopping; ms -= 50)
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(ms, 50)));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -646,7 +673,7 @@ static int acr122Loop(PcscHandle ctx, const char *reader)
     NOTICE_LOG(NAOMI, "nfc: ACR122U read by the loader every 250 ms (its own polling off: setting %02X -> %02X)", old, old & 0x7F);
     const unsigned char *keys[2] = {aimeKey, banaKey};
     int n = 0;
-    for (;;)
+    while (!stopping)
     {
         static const unsigned char listA[] = {0xD4, 0x4A, 0x01, 0x00};
         static const unsigned char listF212[] = {0xD4, 0x4A, 0x01, 0x01, 0x00, 0xFF, 0xFF, 0x01, 0x00};
@@ -723,7 +750,7 @@ static int pcscThread(void *unused)
         return 0;
     PcscHandle ctx = 0;
     int told = 0;
-    for (;;)
+    while (!stopping)
     {
         if (!ctx && (unsigned long)sc.EstablishContext(SC_SCOPE_USER, NULL, NULL, &ctx) != SC_SUCCESS)
         {
@@ -772,7 +799,7 @@ static int pcscThread(void *unused)
         rs.szReader = name;
         rs.dwCurrentState = SC_STATE_UNAWARE;
         int read = 0, tries = 0;
-        for (;;)
+        while (!stopping)
         {
             r = (unsigned long)sc.GetStatusChange(ctx, read ? 1000 : 300, &rs, 1);
             if (r != SC_SUCCESS && r != SC_E_TIMEOUT)
@@ -807,6 +834,8 @@ static int pcscThread(void *unused)
             pcscVerbose = 0;
         }
         publish(NULL);
+        if (stopping)
+            break;
         NOTICE_LOG(NAOMI, "nfc: PC/SC reader \"%s\" lost (%08lX)", name, r);
         if (r == SC_E_SERVICE_STOPPED || r == SC_E_NO_SERVICE || r == SC_E_INVALID_HANDLE)
         {
@@ -815,6 +844,8 @@ static int pcscThread(void *unused)
         }
         sleepMs(1000);
     }
+    if (ctx)
+        sc.ReleaseContext(ctx);
     return 0;
 }
 
@@ -1073,7 +1104,7 @@ static void pn532Loop(Port h)
         NOTICE_LOG(NAOMI, "nfc: no PN532 answers on that port");
         return;
     }
-    for (;;)
+    while (!stopping)
     {
         unsigned char a[64];
         static const unsigned char listA[] = {0xD4, 0x4A, 0x01, 0x00};
@@ -1282,7 +1313,7 @@ static void segaLoop(Port h)
     // sent when it changes
     unsigned ledSent = 0xFFFFFFFF, cardColour = 0;
     bool hadCard = false;
-    for (;;)
+    while (!stopping)
     {
         static const unsigned char both = 0x03; // MIFARE and FeliCa
         unsigned led = hadCard ? cardColour : 0x0000FF;
@@ -1351,6 +1382,7 @@ static void segaLoop(Port h)
         segaRequest(h, 0x41, NULL, 0, a, &an, 300);
         sleepMs(200);
     }
+    segaLed(h, 0); // stopped: the LEDs off
 }
 
 // ---- AIC Pico: its AIME port found ----
@@ -1468,7 +1500,7 @@ static int serialThread(void *unused)
     (void)unused;
     int told = 0;
     bool findPico = mode == NFC_READER_PICO && !device[0]; // the Pico's port found again at each try
-    for (;;)
+    while (!stopping)
     {
         if (findPico)
         {
@@ -1486,7 +1518,7 @@ static int serialThread(void *unused)
         if (h == NO_PORT)
         {
             if (!told++)
-                NOTICE_LOG(NAOMI, "nfc: the reader's port \"%s\" cannot be opened (CARD_READER_DEVICE: COM5, /dev/ttyUSB0...); "
+                NOTICE_LOG(NAOMI, "nfc: the reader's port \"%s\" cannot be opened (CardReaderDevice: COM5, /dev/ttyUSB0...); "
                          "tried again",
                          device);
             sleepMs(3000);
@@ -1508,20 +1540,50 @@ static int serialThread(void *unused)
 
 // ---------------------------------------------------------------------------------------------------------------------
 
+void nfcReaderStop()
+{
+    started = false;
+    mode = NFC_READER_EMULATED;
+    if (worker == nullptr)
+        return;
+    stopping = true;
+    worker->join(); // its loops see stopping within a second
+    delete worker;
+    worker = nullptr;
+    stopping = false;
+    std::lock_guard<std::mutex> guard(lock);
+    present = false;
+    leftAt = 0;
+    NOTICE_LOG(NAOMI, "nfc: real card reader stopped");
+}
+
+NfcReaderMode nfcReaderUpdate()
+{
+    const std::string wantMode = config::CardReader;
+    const std::string wantDevice = config::CardReaderDevice;
+    if (started && wantMode == startedMode && wantDevice == startedDevice)
+        return (NfcReaderMode)mode;
+    // the first time, or the options changed (the settings, another game's): the reader started again with them
+    nfcReaderStop();
+    started = true;
+    startedMode = wantMode;
+    startedDevice = wantDevice;
+    mode = parseMode(wantMode);
+    snprintf(device, sizeof(device), "%s", wantDevice.c_str());
+#ifdef NFC_READER_SUPPORTED
+    if (mode != NFC_READER_EMULATED)
+    {
+        static const char *const names[] = {"EMULATED", "PCSC", "PN532", "SEGA", "PICO"};
+        NOTICE_LOG(NAOMI, "nfc: real card reader, CardReader = %s, CardReaderDevice = \"%s\"", names[mode], device);
+        worker = new std::thread(mode == NFC_READER_PCSC ? pcscThread : serialThread, nullptr);
+    }
+#endif
+    return (NfcReaderMode)mode;
+}
+
 bool nfcReaderCard(NfcCard *card)
 {
-    static std::once_flag started;
-    std::call_once(started, [] {
-        // first call (card_reader.cpp, on the emulator's thread): the reader's thread started
-        NfcReaderMode m = nfcReaderMode();
-#ifdef NFC_READER_SUPPORTED
-        if (m != NFC_READER_EMULATED)
-            std::thread(m == NFC_READER_PCSC ? pcscThread : serialThread, nullptr).detach();
-#else
-        (void)m;
-#endif
-    });
-    if (mode == NFC_READER_EMULATED)
+    if (worker == nullptr)
         return false;
     std::lock_guard<std::mutex> guard(lock);
     cardExpire();

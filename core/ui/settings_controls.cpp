@@ -1185,9 +1185,9 @@ void gui_settings_controls(std::array<bool, 4>& mapleDevicesChanges, std::array<
 		ImGui::SameLine();
 		ShowHelpMarker(T("A real card (Aime, Banapass, FeliCa) held to a real reader of the PC picks the player's card "
 				"(<game>-<access code>.card) and inserts it, as Insert Card does: Initial D, Derby Owners Club, Club Kart, WCCF. "
-				"Windows and Linux. Taken at the next start of the game."));
+				"Windows and Linux. Applied when the game resumes."));
 		if (current != 0)
-			InputText(T("Card Reader Device"), &config::CardReaderDevice.get(), ImGuiInputTextFlags_CharsNoBlank);
+			InputText(T("Card Reader Device"), &config::CardReaderDevice.get());
 		if (current != 0)
 		{
 			ImGui::SameLine();

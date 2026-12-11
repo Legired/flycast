@@ -39,7 +39,9 @@ bool readerAvailable();
 
 // A real NFC card held to the PC's reader (nfc_reader.h): inserted as the Insert Card button does, each frame
 void realCardPoll();
-// Its access code, the owner of the card files (empty: none, the emulated card)
+// Its access code while it is on the reader, the owner of the card files inserted then (empty: none, the emulated card)
 const std::string& getRealCardOwner();
+// The game closed: the real card forgotten and the reader's thread stopped
+void realCardTerm();
 
 }

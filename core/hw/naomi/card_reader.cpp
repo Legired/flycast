@@ -33,8 +33,23 @@
 
 namespace card_reader {
 
-// A real card held to the PC's reader (nfc_reader.h): its access code, the owner of the card files from then on
+// A real card held to the PC's reader (nfc_reader.h): its access code, the owner of the card files inserted while it
+// is on the reader (empty once it is taken off: the Insert Card button's card is the emulated one)
 static std::string realCardOwner;
+static unsigned realCardSerial;  // the last real card inserted (nfc::NfcCard::serial)
+static bool realCardIn;          // it is still on the reader
+static bool realCardEjecting;    // taken off: its card ejected as soon as the game lets it (an RFID card unlocked)
+static bool realCardWaitTold;
+
+// The real card forgotten: the game closed or another one starting
+static void realCardReset()
+{
+	realCardOwner.clear();
+	realCardSerial = 0;
+	realCardIn = false;
+	realCardEjecting = false;
+	realCardWaitTold = false;
+}
 
 // The card file: <game>.card, or <game>-<access code>.card for the real card's player
 static std::string ownerCardPath()
@@ -1043,6 +1058,13 @@ void wccfInit() {
 
 void term() {
 	cardReader.reset();
+	realCardReset();
+}
+
+void realCardTerm()
+{
+	realCardReset();
+	nfc::nfcReaderStop();
 }
 
 class BarcodeReader final : public SerialPort::Pipe
@@ -1140,44 +1162,58 @@ void ejectCard()
 
 // A real NFC card held to the PC's reader (nfc_reader.h, the [naomi] option CardReader), each frame on the emulator's
 // thread: its access code picks the player's card file (<game>-<code>.card, made by the game the first time) and the
-// card is inserted, as the Insert Card button does. A card in the reader stays until the game ejects it; the real card
-// taken off the reader ejects the HW210's IC card (WCCF), which sits on its reader while the player plays.
+// card is inserted, as the Insert Card button does. The card's file is kept by the card reader from its insertion: the
+// game's saves go to it whatever card is on the PC's reader later. Taken off the reader, the real card ejects the
+// HW210's IC card (WCCF), which sits on its reader while the player plays, and the RFID card once the game unlocks it;
+// the other card readers eject the card themselves.
 void realCardPoll()
 {
-	if (nfc::nfcReaderMode() == nfc::NFC_READER_EMULATED || config::GGPOEnable)
+	if (config::GGPOEnable)
 		return;
-	if (cardReader == nullptr && getRfidCardData(0) == nullptr)
+	if (cardReader == nullptr && !rfidReaderPresent(0))
 		return; // no card reader the real card can stand for (a barcode reader reads printed cards)
-	static unsigned lastSerial;
-	static bool inserted;
-	static bool told;
+	if (nfc::nfcReaderUpdate() == nfc::NFC_READER_EMULATED)
+		return;
 	nfc::NfcCard card;
 	bool onReader = nfc::nfcReaderCard(&card);
-	if (onReader && card.serial != lastSerial)
+	if (realCardIn && (!onReader || card.serial != realCardSerial))
 	{
-		if (cardReader != nullptr && cardReader->hasCard())
+		// taken off the reader (or another card put in its place)
+		NOTICE_LOG(NAOMI, "nfc: card %s taken off the reader", realCardOwner.c_str());
+		realCardIn = false;
+		realCardOwner.clear();
+		realCardEjecting = true;
+	}
+	if (realCardEjecting)
+	{
+		if (cardReader != nullptr)
+		{
+			cardReader->ejectCard();
+			realCardEjecting = false;
+		}
+		else if (ejectRfidCard(0))
+			realCardEjecting = false;
+	}
+	if (onReader && !realCardIn && card.serial != realCardSerial)
+	{
+		if (cardReader != nullptr ? cardReader->hasCard() : rfidCardInserted(0))
 		{
 			// the last player's card still inside: this one waits for its eject
-			if (!told)
+			if (!realCardWaitTold)
 				NOTICE_LOG(NAOMI, "nfc: a card is still in the reader: the real card is inserted once it is ejected");
-			told = true;
+			realCardWaitTold = true;
 			return;
 		}
-		told = false;
-		lastSerial = card.serial;
+		realCardWaitTold = false;
+		realCardEjecting = false;
+		realCardSerial = card.serial;
+		realCardIn = true;
 		char digits[21];
 		nfc::nfcAccessDigits(&card, digits);
 		realCardOwner = digits;
 		NOTICE_LOG(NAOMI, "nfc: card %s held to the reader: its card file %s", digits, ownerCardPath().c_str());
 		os_notify(strprintf("Card ...%s", digits + 16).c_str(), 2000);
 		insertCard(0);
-		inserted = true;
-	}
-	else if (!onReader && inserted)
-	{
-		inserted = false;
-		NOTICE_LOG(NAOMI, "nfc: card %s taken off the reader", realCardOwner.c_str());
-		ejectCard();
 	}
 }
 

@@ -3280,12 +3280,15 @@ struct RFIDReaderWriterImpl : public RFIDReaderWriter
 	void deserialize(Deserializer& deser) override;
 
 	void insertCard();
+	bool isCardInserted() const { return cardInserted; }
+	bool ejectCard();
 	const u8 *getCardData();
 	void setCardData(u8 *data);
 
 private:
 	u32 getStatus() const;
 	std::string getCardPath() const;
+	std::string defaultCardPath() const;
 	void loadCard();
 	void saveCard() const;
 
@@ -3294,6 +3297,8 @@ private:
 	bool cardInserted = false;
 	bool cardLocked = false;
 	bool transientData = false;
+	// the inserted card's file, chosen at its insertion: a real card held to the PC's reader later changes nothing
+	std::string cardFile;
 };
 
 std::shared_ptr<maple_device> RFIDReaderWriter::Create() {
@@ -3484,13 +3489,18 @@ void RFIDReaderWriterImpl::OnSetup()
 
 std::string RFIDReaderWriterImpl::getCardPath() const
 {
+	return cardFile.empty() ? defaultCardPath() : cardFile;
+}
+
+std::string RFIDReaderWriterImpl::defaultCardPath() const
+{
 	int playerNum;
 	if (config::GGPOEnable && !config::ActAsServer)
 		// Always load P1 card with GGPO to be consistent with P1 inputs being used
 		playerNum = 1;
 	else
 		playerNum = player_num + 1;
-	// a real NFC card held to the PC's reader (card_reader.cpp): player 1's card of that access code
+	// a real NFC card on the PC's reader (card_reader.cpp): player 1's card of that access code
 	if (playerNum == 1 && !card_reader::getRealCardOwner().empty())
 		return hostfs::getArcadeFlashPath() + "-p1-" + card_reader::getRealCardOwner() + ".card";
 	return hostfs::getArcadeFlashPath() + "-p" + std::to_string(playerNum) + ".card";
@@ -3595,20 +3605,31 @@ void RFIDReaderWriterImpl::deserialize(Deserializer& deser)
 	deser >> d4Seen;
 	deser >> cardInserted;
 	deser >> cardLocked;
+	// the card's file isn't saved: an inserted card takes the one of the card on the PC's reader now, or the usual one
+	cardFile = cardInserted ? defaultCardPath() : std::string();
 }
 
 void RFIDReaderWriterImpl::insertCard()
 {
 	if (!cardInserted) {
 		cardInserted = true;
+		cardFile = defaultCardPath();
 		loadCard();
 	}
-	else if (!cardLocked)
+	else
+		ejectCard();
+}
+
+bool RFIDReaderWriterImpl::ejectCard()
+{
+	if (cardInserted && !cardLocked)
 	{
 		cardInserted = false;
+		cardFile.clear();
 		if (!transientData)
 			memset(cardData, 0, sizeof(cardData));
 	}
+	return !cardInserted;
 }
 
 const u8 *RFIDReaderWriterImpl::getCardData() {
@@ -3626,6 +3647,31 @@ void insertRfidCard(int playerNum)
 	std::shared_ptr<maple_device> mapleDev = MapleDevices[1 + playerNum][5];
 	if (mapleDev != nullptr && mapleDev->get_device_type() == MDT_RFIDReaderWriter)
 		std::static_pointer_cast<RFIDReaderWriterImpl>(mapleDev)->insertCard();
+}
+
+static std::shared_ptr<RFIDReaderWriterImpl> getRfidReader(int playerNum)
+{
+	std::shared_ptr<maple_device> mapleDev = MapleDevices[1 + playerNum][5];
+	if (mapleDev != nullptr && mapleDev->get_device_type() == MDT_RFIDReaderWriter)
+		return std::static_pointer_cast<RFIDReaderWriterImpl>(mapleDev);
+	return nullptr;
+}
+
+bool rfidReaderPresent(int playerNum) {
+	return getRfidReader(playerNum) != nullptr;
+}
+
+bool rfidCardInserted(int playerNum)
+{
+	auto reader = getRfidReader(playerNum);
+	return reader != nullptr && reader->isCardInserted();
+}
+
+// The card taken out, unless the game locks it: whether no card is in
+bool ejectRfidCard(int playerNum)
+{
+	auto reader = getRfidReader(playerNum);
+	return reader == nullptr || reader->ejectCard();
 }
 
 void setRfidCardData(int playerNum, u8 *data)
