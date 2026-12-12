@@ -40,6 +40,7 @@ static unsigned realCardSerial;  // the last real card inserted (nfc::NfcCard::s
 static bool realCardIn;          // it is still on the reader
 static bool realCardEjecting;    // taken off: its card ejected as soon as the game lets it (an RFID card unlocked)
 static bool realCardWaitTold;
+static bool realCardPending;     // on the reader, inserted when the game waits for a card
 
 // The real card forgotten: the game closed or another one starting
 static void realCardReset()
@@ -49,6 +50,7 @@ static void realCardReset()
 	realCardIn = false;
 	realCardEjecting = false;
 	realCardWaitTold = false;
+	realCardPending = false;
 }
 
 // The card file: <game>.card, or <game>-<access code>.card for the real card's player
@@ -71,7 +73,8 @@ public:
 	void insertCard()
 	{
 		// the card's file kept while it is in the reader: another real card held to the reader meanwhile changes nothing
-		cardFile = ownerCardPath();
+		if (!cardInserted)
+			cardFile = ownerCardPath();
 		cardInserted = loadCard();
 		if (cardInserted)
 			INFO_LOG(NAOMI, "Card inserted");
@@ -79,15 +82,37 @@ public:
 
 	virtual void ejectCard() {}
 
+	// A card from the dispenser: the file of the real card whose insertion found no card file (its player buys one),
+	// kept while that card is on the PC's reader; else the usual one. Never the file of a card ejected before
+	void newCard()
+	{
+		if (cardFile.empty())
+			cardFile = hostfs::getArcadeFlashPath() + ".card";
+		cardInserted = true;
+	}
+
+	// The real card taken off the PC's reader while no card is in: its file no longer the one a new card takes
+	void forgetFile()
+	{
+		if (!cardInserted)
+			cardFile.clear();
+	}
+
 	bool hasCard() const {
 		return cardInserted;
+	}
+
+	// Whether the game waits for a card: one put in before would be taken for a jam
+	virtual bool waitsForCard() const {
+		return true;
 	}
 
 protected:
 	virtual bool loadCard() = 0;
 
+	// The inserted card's file; none chosen (no card inserted): the usual one, never the real card's
 	std::string cardPath() const {
-		return cardFile.empty() ? ownerCardPath() : cardFile;
+		return cardFile.empty() ? hostfs::getArcadeFlashPath() + ".card" : cardFile;
 	}
 
 	bool loadCard(u8 *cardData, u32 len)
@@ -228,6 +253,11 @@ public:
 		return outBuffer.size();
 	}
 
+	// The game polls the reader with this command until a card is in. Put in before, the card is taken for a jam (Initial D)
+	bool waitsForCard() const override {
+		return rxCommandLen > 4 && rxCommand[0] == CARD_READ && rxCommand[4] == '2';
+	}
+
 protected:
 	enum Commands
 	{
@@ -275,7 +305,7 @@ protected:
 
 		case CARD_NEW:
 			INFO_LOG(NAOMI, "New card");
-			cardInserted = true;
+			newCard();
 			doorOpen = false;
 			status1 = getStatus1();
 			break;
@@ -328,7 +358,10 @@ protected:
 		case CARD_EJECT:
 			NOTICE_LOG(NAOMI, "Card ejected");
 			if (cardInserted)
+			{
 				os_notify(i18n::T("Card ejected"), 2000);
+				cardFile.clear(); // the next card, a new one included, doesn't take its file
+			}
 			cardInserted = false;
 			status1 = getStatus1();
 			break;
@@ -622,12 +655,15 @@ private:
 		case CARD_EJECT:
 			NOTICE_LOG(NAOMI, "Card ejected");
 			if (cardInserted)
+			{
 				os_notify(i18n::T("Card ejected"), 2000);
+				cardFile.clear(); // the next card, a new one included, doesn't take its file
+			}
 			cardInserted = false;
 			break;
 		case CARD_NEW:
 			INFO_LOG(NAOMI, "New card");
-			cardInserted = true;
+			newCard();
 			break;
 		case CARD_INIT:
 			DEBUG_LOG(NAOMI, "Card init");
@@ -922,6 +958,7 @@ public:
 		NOTICE_LOG(NAOMI, "Card ejected");
 		os_notify(i18n::T("Card ejected"), 2000);
 		cardInserted = false;
+		cardFile.clear();
 		cardExpired = false;
 		memset(cardData[0], 0, CARD_SZ);
 		memset(cardData[1], 0, CARD_SZ);
@@ -1183,12 +1220,14 @@ void realCardPoll()
 		realCardIn = false;
 		realCardOwner.clear();
 		realCardEjecting = true;
+		realCardPending = false;
 	}
 	if (realCardEjecting)
 	{
 		if (cardReader != nullptr)
 		{
 			cardReader->ejectCard();
+			cardReader->forgetFile();
 			realCardEjecting = false;
 		}
 		else if (ejectRfidCard(0))
@@ -1213,6 +1252,12 @@ void realCardPoll()
 		realCardOwner = digits;
 		NOTICE_LOG(NAOMI, "nfc: card %s held to the reader: its card file %s", digits, ownerCardPath().c_str());
 		os_notify(strprintf("Card ...%s", digits + 16).c_str(), 2000);
+		realCardPending = true;
+	}
+	// inserted when the game waits for a card, if none was put in meanwhile (Insert Card)
+	if (realCardPending && (cardReader != nullptr ? cardReader->waitsForCard() && !cardReader->hasCard() : !rfidCardInserted(0)))
+	{
+		realCardPending = false;
 		insertCard(0);
 	}
 }
@@ -1221,7 +1266,7 @@ bool readerAvailable()
 {
 	return cardReader != nullptr
 			|| barcodeAvailable()
-			|| getRfidCardData(0) != nullptr;
+			|| rfidReaderPresent(0);
 }
 
 }

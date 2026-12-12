@@ -63,6 +63,7 @@ struct NfcCard
 	unsigned char blocks[3][16];  // MIFARE: sector 0's blocks 0 to 2, when its key was known
 	int blocksRead;               // 1: blocks read (Aime or Banapass key)
 	int banapass;                 // the Banapass key opened it
+	int sectorFailed;             // MIFARE Classic: its sector 0 tried with both keys, not read
 	unsigned char access[10];     // the access code, BCD (20 digits): block 2's, else made of the ID
 	unsigned serial;              // changes each time a card is put on the reader
 };

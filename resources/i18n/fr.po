@@ -3139,3 +3139,7 @@ msgstr "Périphérique du lecteur de cartes"
 # njz3 fork: real card reader
 msgid "PC/SC: part of the reader's name, empty for the first one. PN532 and Sega: the serial port (COM5, /dev/ttyUSB0; COM5:38400 for another speed). AIC Pico: empty to find its AIME port by itself."
 msgstr "PC/SC : une partie du nom du lecteur, vide pour le premier. PN532 et Sega : le port série (COM5, /dev/ttyUSB0 ; COM5:38400 pour une autre vitesse). AIC Pico : vide pour trouver son port AIME tout seul."
+
+# njz3 fork: real card reader
+msgid "The card of the state loaded is not saved"
+msgstr "La carte de l'état chargé n'est pas sauvegardée"

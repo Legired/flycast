@@ -1175,6 +1175,8 @@ void gui_settings_controls(std::array<bool, 4>& mapleDevicesChanges, std::array<
 		for (int i = 0; i < 5; i++)
 			if (stricmp(config::CardReader.get().c_str(), values[i]) == 0)
 				current = i;
+		if (stricmp(config::CardReader.get().c_str(), "AIC_PICO") == 0) // its other name (nfc_reader.cpp)
+			current = 4;
 		if (ImGui::BeginCombo(T("Card Reader"), T(labels[current]), ImGuiComboFlags_None))
 		{
 			for (int i = 0; i < 5; i++)

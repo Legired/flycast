@@ -53,6 +53,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifdef NFC_READER_SUPPORTED
 #ifdef _WIN32
@@ -93,22 +94,36 @@ static int strcasecmpPortable(const char *a, const char *b)
 static const unsigned char aimeKey[6] = {0x57, 0x43, 0x43, 0x46, 0x76, 0x32};
 static const unsigned char banaKey[6] = {0x60, 0x90, 0xD0, 0x06, 0x32, 0xF5};
 
-// The reader running: its mode and device, set before its thread starts and unchanged while it runs (device: the Pico's
-// port found by the thread)
-static int mode = NFC_READER_EMULATED;
-static char device[128];
-
 // Never destroyed: a thread still running when the process exits finds them as they were
 static std::mutex &lock = *new std::mutex;
 static NfcCard kept;
 static bool present = false;
 static unsigned serialCount = 0;
 
-// The reader's thread, on the emulator's thread only: started and stopped by nfcReaderUpdate() and nfcReaderStop()
-static std::atomic<bool> stopping{false};
-static std::thread *worker = nullptr;
+// A reader's thread and what it reads: its own mode and device (the Pico's port found by the thread), unchanged by the
+// options changing meanwhile; stop asks it to end, done says it has
+struct Run
+{
+    std::atomic<bool> stop{false};
+    std::atomic<bool> done{false};
+    int mode = NFC_READER_EMULATED;
+    char device[128] = {};
+    std::vector<Run *> previous; // the readers before, joined by this thread before it opens the reader
+    std::thread thread;
+};
+static thread_local Run *run = nullptr; // the reader's thread's own
+
+// The emulator's thread only: started and stopped by nfcReaderUpdate() and nfcReaderStop()
+static Run *current = nullptr;               // the reader running
+static std::vector<Run *> retiring;          // readers asked to stop, not yet joined
+static NfcReaderMode currentMode = NFC_READER_EMULATED;
 static bool started = false;                   // nfcReaderUpdate() chose the reader
 static std::string startedMode, startedDevice; // the options it was chosen with
+
+static bool stopping()
+{
+    return run != nullptr && run->stop;
+}
 
 // The mode an option's value names
 static int parseMode(const std::string& value)
@@ -130,7 +145,7 @@ static int parseMode(const std::string& value)
 
 NfcReaderMode nfcReaderMode()
 {
-    return (NfcReaderMode)mode;
+    return currentMode;
 }
 
 static uint64_t now()
@@ -142,7 +157,7 @@ static uint64_t now()
 // Cut short when the reader's thread is asked to stop
 static void sleepMs(int ms)
 {
-    for (; ms > 0 && !stopping; ms -= 50)
+    for (; ms > 0 && !stopping(); ms -= 50)
         std::this_thread::sleep_for(std::chrono::milliseconds(std::min(ms, 50)));
 }
 
@@ -215,21 +230,45 @@ static void cardExpire()
     }
 }
 
-// The card now on the reader, NULL for none
-static void publish(NfcCard *c)
+// A MIFARE Classic whose sector 0 could not be read (the card badly put, moved off the field): read again this many
+// times, the last tries within a few seconds, before its access code is made of its ID. Else one card read badly once
+// would give two codes, two card files
+#define SECTOR0_TRIES 6
+#define SECTOR0_TRIES_MS 3000
+static unsigned char retryUid[10];
+static int retryUidLength = 0, retryCount = 0;
+static uint64_t retryAt = 0;
+
+// The card now on the reader, NULL for none. False when the card is not taken yet (its sector 0 to be read again):
+// what was on the reader before stays
+static bool publish(NfcCard *c)
 {
-    lock.lock();
+    std::lock_guard<std::mutex> guard(lock);
     cardExpire();
     if (!c)
     {
         if (present && !leftAt)
             leftAt = now() | 1;
+        return true;
     }
-    else
+    bool same = present && kept.type == c->type && kept.uidLength == c->uidLength && !memcmp(kept.uid, c->uid, c->uidLength);
+    if (!same && c->type == NFC_CARD_MIFARE && c->sectorFailed)
+    {
+        uint64_t t = now();
+        if (retryUidLength != c->uidLength || memcmp(retryUid, c->uid, c->uidLength) || t - retryAt > SECTOR0_TRIES_MS)
+        {
+            memcpy(retryUid, c->uid, c->uidLength);
+            retryUidLength = c->uidLength;
+            retryCount = 0;
+        }
+        retryAt = t;
+        if (++retryCount < SECTOR0_TRIES)
+            return false;
+        WARN_LOG(NAOMI, "nfc: a MIFARE whose sector 0 could not be read (%d tries): its access code made of its ID", retryCount);
+    }
+    retryUidLength = 0;
     {
         cardFinish(c);
-        bool same = present && kept.type == c->type && kept.uidLength == c->uidLength &&
-                    !memcmp(kept.uid, c->uid, c->uidLength);
         leftAt = 0;
         if (!same)
         {
@@ -253,7 +292,7 @@ static void publish(NfcCard *c)
         kept.serial = serialCount;
         present = true;
     }
-    lock.unlock();
+    return true;
 }
 
 // The card the thread sees again: unchanged when it is the one kept (its blocks not read again)
@@ -377,7 +416,12 @@ static bool pcscLoad()
         ERROR_LOG(NAOMI, "nfc: %s cannot be loaded: no PC/SC reader", PCSC_LIBRARY);
         return false;
     }
-#define SC_LOAD(field, name)                                                                                               if (!(*(void **)&sc.field = pcscFunction(lib, name)))                                                                  {                                                                                                                          ERROR_LOG(NAOMI, "nfc: %s has no %s: no PC/SC reader", PCSC_LIBRARY, name);                                            return false;                                                                                                      }
+#define SC_LOAD(field, name) \
+    if (!(*(void **)&sc.field = pcscFunction(lib, name))) \
+    { \
+        ERROR_LOG(NAOMI, "nfc: %s has no %s: no PC/SC reader", PCSC_LIBRARY, name); \
+        return false; \
+    }
     SC_LOAD(EstablishContext, "SCardEstablishContext");
     SC_LOAD(ReleaseContext, "SCardReleaseContext");
     SC_LOAD(ListReaders, "SCardListReaders" PCSC_A);
@@ -577,9 +621,9 @@ static int pcscRead(PcscHandle ctx, const char *reader, PcscDword readerState, N
                 else
                     sc.Reconnect(h, SC_SHARE_SHARED, SC_PROTOCOL_T0 | SC_PROTOCOL_T1, SC_RESET_CARD, &protocol);
             }
+            c->sectorFailed = !c->blocksRead;
             if (!c->blocksRead && pcscVerbose)
-                INFO_LOG(NAOMI, "nfc:   a MIFARE whose sector 0 opens with neither the Aime's nor the Banapass's key: its access "
-                         "code made of its ID");
+                INFO_LOG(NAOMI, "nfc:   a MIFARE whose sector 0 opens with neither the Aime's nor the Banapass's key");
         }
     }
     sc.Disconnect(h, SC_LEAVE_CARD);
@@ -673,7 +717,7 @@ static int acr122Loop(PcscHandle ctx, const char *reader)
     NOTICE_LOG(NAOMI, "nfc: ACR122U read by the loader every 250 ms (its own polling off: setting %02X -> %02X)", old, old & 0x7F);
     const unsigned char *keys[2] = {aimeKey, banaKey};
     int n = 0;
-    while (!stopping)
+    while (!stopping())
     {
         static const unsigned char listA[] = {0xD4, 0x4A, 0x01, 0x00};
         static const unsigned char listF212[] = {0xD4, 0x4A, 0x01, 0x01, 0x00, 0xFF, 0xFF, 0x01, 0x00};
@@ -691,6 +735,7 @@ static int acr122Loop(PcscHandle ctx, const char *reader)
             c.uidLength = a[7] < 10 ? a[7] : 10;
             memcpy(c.uid, a + 8, c.uidLength);
             if (!stillThere(c.uid, c.uidLength) && (a[6] & 0x08))
+            {
                 for (int k = 0; k < 4 && !c.blocksRead; k++)
                 {
                     if (k)
@@ -701,6 +746,8 @@ static int acr122Loop(PcscHandle ctx, const char *reader)
                         c.banapass = k >= 2;
                     }
                 }
+                c.sectorFailed = !c.blocksRead;
+            }
             found = 1;
         }
         else
@@ -750,7 +797,7 @@ static int pcscThread(void *unused)
         return 0;
     PcscHandle ctx = 0;
     int told = 0;
-    while (!stopping)
+    while (!stopping())
     {
         if (!ctx && (unsigned long)sc.EstablishContext(SC_SCOPE_USER, NULL, NULL, &ctx) != SC_SUCCESS)
         {
@@ -766,7 +813,7 @@ static int pcscThread(void *unused)
         const char *reader = NULL;
         for (const char *p = readers; r == SC_SUCCESS && *p; p += strlen(p) + 1)
         {
-            if (!device[0] || containsI(p, device))
+            if (!run->device[0] || containsI(p, run->device))
             {
                 reader = p;
                 break;
@@ -776,7 +823,7 @@ static int pcscThread(void *unused)
         {
             if (!told++)
                 NOTICE_LOG(NAOMI, "nfc: no PC/SC reader%s%s%s found yet (plug one in: it is looked for again)",
-                         device[0] ? " named \"" : "", device, device[0] ? "\"" : "");
+                         run->device[0] ? " named \"" : "", run->device, run->device[0] ? "\"" : "");
             if (r == SC_E_SERVICE_STOPPED || r == SC_E_NO_SERVICE)
             {
                 sc.ReleaseContext(ctx);
@@ -799,9 +846,9 @@ static int pcscThread(void *unused)
         rs.szReader = name;
         rs.dwCurrentState = SC_STATE_UNAWARE;
         int read = 0, tries = 0;
-        while (!stopping)
+        while (!stopping())
         {
-            r = (unsigned long)sc.GetStatusChange(ctx, read ? 1000 : 300, &rs, 1);
+            r = (unsigned long)sc.GetStatusChange(ctx, 250, &rs, 1); // short: a stop seen within it
             if (r != SC_SUCCESS && r != SC_E_TIMEOUT)
                 break; // the reader gone, the service stopped: looked for again
             if (r == SC_SUCCESS)
@@ -825,8 +872,8 @@ static int pcscThread(void *unused)
             pcscVerbose = tries == 0 && !held;
             if (pcscRead(ctx, name, rs.dwCurrentState, &c))
             {
-                publish(&c);
-                read = 1;
+                if (publish(&c))
+                    read = 1; // else read again (its sector 0)
             }
             else if (++tries % 20 == 0)
                 INFO_LOG(NAOMI, "nfc: the card on the reader still unread after %d tries (state %08lX)", tries,
@@ -834,7 +881,7 @@ static int pcscThread(void *unused)
             pcscVerbose = 0;
         }
         publish(NULL);
-        if (stopping)
+        if (stopping())
             break;
         NOTICE_LOG(NAOMI, "nfc: PC/SC reader \"%s\" lost (%08lX)", name, r);
         if (r == SC_E_SERVICE_STOPPED || r == SC_E_NO_SERVICE || r == SC_E_INVALID_HANDLE)
@@ -879,7 +926,7 @@ static speed_t baudFlag(int baud)
 static Port serialOpen(int defaultBaud)
 {
     char port[128];
-    snprintf(port, sizeof(port), "%s", device);
+    snprintf(port, sizeof(port), "%s", run->device);
     int baud = defaultBaud;
     char *colon = strrchr(port, ':');
     if (colon)
@@ -1049,9 +1096,19 @@ static int pn532Command(Port h, const unsigned char *d, int n, unsigned char *ou
                 return c;
             data[i] = (unsigned char)c;
         }
-        serialByte(h, deadline); // DCS
+        int dcs = serialByte(h, deadline);
+        if (dcs < 0)
+            return dcs;
         serialByte(h, deadline); // postamble
-        if (len < 2 || data[0] != 0xD5)
+        unsigned char check = (unsigned char)dcs;
+        for (int i = 0; i < len; i++)
+            check += data[i];
+        if (check != 0) // a byte damaged on the line
+        {
+            WARN_LOG(NAOMI, "nfc: PN532 frame with a wrong checksum, ignored");
+            return -1;
+        }
+        if (len < 2 || data[0] != 0xD5 || data[1] != (unsigned char)(d[1] + 1))
             return -1;
         int k = len < room ? len : room;
         memcpy(out, data, k);
@@ -1104,7 +1161,7 @@ static void pn532Loop(Port h)
         NOTICE_LOG(NAOMI, "nfc: no PN532 answers on that port");
         return;
     }
-    while (!stopping)
+    while (!stopping())
     {
         unsigned char a[64];
         static const unsigned char listA[] = {0xD4, 0x4A, 0x01, 0x00};
@@ -1133,6 +1190,7 @@ static void pn532Loop(Port h)
                         c.banapass = k >= 2;
                     }
                 }
+                c.sectorFailed = !c.blocksRead;
             }
             publish(&c);
         }
@@ -1228,6 +1286,14 @@ static int segaRequest(Port h, unsigned char cmd, const unsigned char *payload, 
             if (an >= (int)sizeof(a))
                 return -1;
         }
+        unsigned char check = 0;
+        for (int i = 0; i < an - 1; i++)
+            check += a[i];
+        if (check != a[an - 1]) // a byte damaged on the line
+        {
+            WARN_LOG(NAOMI, "nfc: Sega reader frame with a wrong checksum, ignored");
+            return -1;
+        }
         // length addr seq cmd status n payload
         if (an < 7 || a[3] != cmd)
             continue; // another command's answer (an LED's)
@@ -1307,13 +1373,13 @@ static void segaLoop(Port h)
     }
     an = sizeof(a);
     if (segaRequest(h, 0x32, NULL, 0, a, &an, 500) >= 0)
-        NOTICE_LOG(NAOMI, "nfc: %s reader, hardware %.*s", mode == NFC_READER_PICO ? "AIC Pico (Sega protocol)" : "Sega", an,
+        NOTICE_LOG(NAOMI, "nfc: %s reader, hardware %.*s", run->mode == NFC_READER_PICO ? "AIC Pico (Sega protocol)" : "Sega", an,
                  (const char *)a);
     // The LEDs: blue waiting, green while a card read is on the reader, red while one whose blocks could not be read is;
     // sent when it changes
     unsigned ledSent = 0xFFFFFFFF, cardColour = 0;
     bool hadCard = false;
-    while (!stopping)
+    while (!stopping())
     {
         static const unsigned char both = 0x03; // MIFARE and FeliCa
         unsigned led = hadCard ? cardColour : 0x0000FF;
@@ -1349,9 +1415,10 @@ static void segaLoop(Port h)
                 c.uidLength = a[2] < 10 && a[2] <= an - 3 ? a[2] : 4;
                 memcpy(c.uid, a + 3, c.uidLength);
                 if (!stillThere(c.uid, c.uidLength))
+                {
                     for (int bana = 0; bana < 2 && !c.blocksRead; bana++)
                     {
-                        if (bana && mode == NFC_READER_PICO) // the card halted by the refused key: polled again
+                        if (bana && run->mode == NFC_READER_PICO) // the card halted by the refused key: polled again
                         {
                             unsigned char again[64];
                             int againLength = sizeof(again);
@@ -1365,13 +1432,18 @@ static void segaLoop(Port h)
                             c.banapass = bana;
                         }
                     }
+                    c.sectorFailed = !c.blocksRead;
+                }
                 if (!c.blocksRead)
                     memset(c.blocks, 0, sizeof(c.blocks));
             }
-            if (!hadCard) // a card just put on: green read, red not read
-                cardColour = c.type == NFC_CARD_FELICA || c.blocksRead ? 0x00FF00 : 0xFF0000;
-            hadCard = true;
-            publish(&c);
+            // a card just taken: green read, red not read (its access code made of its ID); blue while it is read again
+            if (publish(&c))
+            {
+                if (!hadCard)
+                    cardColour = c.type == NFC_CARD_FELICA || c.blocksRead ? 0x00FF00 : 0xFF0000;
+                hadCard = true;
+            }
         }
         else
         {
@@ -1499,13 +1571,14 @@ static int serialThread(void *unused)
 {
     (void)unused;
     int told = 0;
-    bool findPico = mode == NFC_READER_PICO && !device[0]; // the Pico's port found again at each try
-    while (!stopping)
+    char *device = run->device;
+    bool findPico = run->mode == NFC_READER_PICO && !device[0]; // the Pico's port found again at each try
+    while (!stopping())
     {
         if (findPico)
         {
             device[0] = 0;
-            if (!picoFindPort(device, sizeof(device)))
+            if (!picoFindPort(device, (int)sizeof(run->device)))
             {
                 if (!told++)
                     NOTICE_LOG(NAOMI, "nfc: no AIC Pico plugged in (USB vendor CAFF, its AIME port); looked for again");
@@ -1525,7 +1598,7 @@ static int serialThread(void *unused)
             continue;
         }
         told = 0;
-        if (mode == NFC_READER_PN532)
+        if (run->mode == NFC_READER_PN532)
             pn532Loop(h);
         else
             segaLoop(h);
@@ -1540,50 +1613,101 @@ static int serialThread(void *unused)
 
 // ---------------------------------------------------------------------------------------------------------------------
 
+#ifdef NFC_READER_SUPPORTED
+// A reader's thread: the readers before it joined (the same port, the same PC/SC library), then its own read
+static void runThread(Run *r)
+{
+    run = r;
+    for (Run *p : r->previous)
+    {
+        p->thread.join();
+        delete p;
+    }
+    r->previous.clear(); // the card the reader before had seen kept: still on the reader, it keeps its serial
+    if (r->mode == NFC_READER_PCSC)
+        pcscThread(nullptr);
+    else
+        serialThread(nullptr);
+    r->done = true;
+}
+#endif
+
+// The reader running asked to stop, without waiting for it (it is joined later)
+static void retireCurrent()
+{
+    if (current != nullptr)
+    {
+        current->stop = true;
+        retiring.push_back(current);
+        current = nullptr;
+    }
+    currentMode = NFC_READER_EMULATED;
+}
+
 void nfcReaderStop()
 {
     started = false;
-    mode = NFC_READER_EMULATED;
-    if (worker == nullptr)
-        return;
-    stopping = true;
-    worker->join(); // its loops see stopping within a second
-    delete worker;
-    worker = nullptr;
-    stopping = false;
+    bool wasRunning = current != nullptr;
+    retireCurrent();
+    for (Run *r : retiring)
+    {
+        r->stop = true;
+        r->thread.join(); // its loops see stop within a second; it joins the readers before it first
+        delete r;
+    }
+    retiring.clear();
     std::lock_guard<std::mutex> guard(lock);
     present = false;
     leftAt = 0;
-    NOTICE_LOG(NAOMI, "nfc: real card reader stopped");
+    if (wasRunning)
+        NOTICE_LOG(NAOMI, "nfc: real card reader stopped");
 }
 
 NfcReaderMode nfcReaderUpdate()
 {
+    // the readers asked to stop that have: joined at once
+    for (auto it = retiring.begin(); it != retiring.end();)
+        if ((*it)->done)
+        {
+            (*it)->thread.join();
+            delete *it;
+            it = retiring.erase(it);
+        }
+        else
+            ++it;
     const std::string wantMode = config::CardReader;
     const std::string wantDevice = config::CardReaderDevice;
     if (started && wantMode == startedMode && wantDevice == startedDevice)
-        return (NfcReaderMode)mode;
-    // the first time, or the options changed (the settings, another game's): the reader started again with them
-    nfcReaderStop();
+        return currentMode;
+    // the first time, or the options changed (the settings, another game's): the reader started again with them. The
+    // one before is only asked to stop: the emulator doesn't wait for it, the new reader's thread does
+    retireCurrent();
     started = true;
     startedMode = wantMode;
     startedDevice = wantDevice;
-    mode = parseMode(wantMode);
-    snprintf(device, sizeof(device), "%s", wantDevice.c_str());
+    NfcReaderMode m = (NfcReaderMode)parseMode(wantMode);
 #ifdef NFC_READER_SUPPORTED
-    if (mode != NFC_READER_EMULATED)
+    if (m != NFC_READER_EMULATED)
     {
         static const char *const names[] = {"EMULATED", "PCSC", "PN532", "SEGA", "PICO"};
-        NOTICE_LOG(NAOMI, "nfc: real card reader, CardReader = %s, CardReaderDevice = \"%s\"", names[mode], device);
-        worker = new std::thread(mode == NFC_READER_PCSC ? pcscThread : serialThread, nullptr);
+        Run *r = new Run();
+        r->mode = m;
+        snprintf(r->device, sizeof(r->device), "%s", wantDevice.c_str());
+        r->previous.swap(retiring);
+        NOTICE_LOG(NAOMI, "nfc: real card reader, CardReader = %s, CardReaderDevice = \"%s\"", names[m], r->device);
+        r->thread = std::thread(runThread, r);
+        current = r;
+        currentMode = m;
     }
+#else
+    (void)m;
 #endif
-    return (NfcReaderMode)mode;
+    return currentMode;
 }
 
 bool nfcReaderCard(NfcCard *card)
 {
-    if (worker == nullptr)
+    if (current == nullptr)
         return false;
     std::lock_guard<std::mutex> guard(lock);
     cardExpire();
